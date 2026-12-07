@@ -2,8 +2,9 @@
 
 The test dataset (see ``v4/create_test_data.py``) is a release-only VDS cut down to
 a few short windows, so the pipeline's adjusted genotypes should reproduce the
-release's adj allele counts exactly. These tests read it from GCS and are marked
-``gcs``.
+release's adj allele counts exactly. Pair counts are checked against a direct count
+from genotypes adjusted the way the v4.1 release did (:func:`v4_release_genotypes`).
+These tests read the dataset from GCS and are marked ``gcs``.
 """
 
 import csv
@@ -11,9 +12,10 @@ from pathlib import Path
 
 import hail as hl
 import pytest
+from gnomad.sample_qc.sex import adjusted_sex_ploidy_expr
 
 from tests.conftest import TEST_MAX_DISTANCE
-from v4.discover_mnv import _get_carried_alts
+from v4.discover_mnv import _get_carried_alts, discover_mnv
 
 pytestmark = pytest.mark.gcs
 
@@ -32,6 +34,35 @@ PAIR_COUNT_FIELDS = [
     "dist",
 ]
 """Per-pair fields compared against the stored expected pairs."""
+
+RAW_PAIR_FIELDS = ["n_hethet", "n_homhom", "n_hethom", "n_total", "dist"]
+"""Raw per-pair counts compared against the direct count."""
+
+ADJ_PAIR_FIELDS = [
+    "n_hethet_adj",
+    "n_homhom_adj",
+    "n_hethom_adj",
+    "n_total_adj",
+    "dist",
+]
+"""adj per-pair counts compared against the direct count."""
+
+V4_HIGH_AB_HET_AB_CUTOFF = 0.9
+"""Alt allele balance above which v4.1 counted an adj het as hom-alt.
+
+``ab_cutoff`` of ``densify_and_prep_vds_for_freq`` in
+``gnomad_qc/v4/annotations/generate_freq.py``.
+"""
+
+V4_HIGH_AB_HET_AF_CUTOFF = 0.01
+"""Alt AF above which v4.1 counted high-AB hets as hom-alt.
+
+``af_threshold`` of ``correct_for_high_ab_hets`` in the same module.
+"""
+
+N_PARTITIONS = 16
+"""Partitions the variant data is split into for
+:func:`test_pairs_do_not_depend_on_partitioning`."""
 
 
 def count_alt_alleles(mt: hl.MatrixTable) -> hl.Table:
@@ -250,3 +281,268 @@ def test_pairs_match_expected(mnv_ht: hl.Table, request: pytest.FixtureRequest) 
     with EXPECTED_PAIRS_PATH.open() as f:
         expected = list(csv.DictReader(f, delimiter="\t"))
     assert rows == expected
+
+
+def v4_adj_expr(
+    gt: hl.expr.CallExpression,
+    gq: hl.expr.Int32Expression,
+    dp: hl.expr.Int32Expression,
+    ad: hl.expr.ArrayNumericExpression,
+) -> hl.expr.BooleanExpression:
+    """
+    Get adj the way the v4.1 exome release computed it.
+
+    The same as ``get_adj_expr`` in gnomad_methods before 0.9.1, written out so the
+    check doesn't depend on the installed version. Its het allele balance reads
+    ``AD[GT[1]]``, which for a phased alt-first call (``1|0``) is the ref depth
+    rather than the alt's (gnomad_production#2290). That is a bug, but the v4.1
+    frequencies were computed with it, so the MNV counts have to use it too
+    (gnomad_production#2300).
+
+    :param gt: Split, sex-ploidy-adjusted call.
+    :param gq: Genotype quality.
+    :param dp: Read depth.
+    :param ad: Split allele depths (``[non-alt, alt]``).
+    :return: Whether the call passes adj.
+    """
+    het_ab = (
+        hl.case()
+        .when(~gt.is_het(), True)
+        .when(gt.is_het_ref(), ad[gt[1]] / dp >= 0.2)
+        .default((ad[gt[0]] / dp >= 0.2) & (ad[gt[1]] / dp >= 0.2))
+    )
+    return (gq >= 20) & hl.if_else(gt.is_haploid(), dp >= 5, dp >= 10) & het_ab
+
+
+def v4_release_genotypes(test_data: dict) -> hl.MatrixTable:
+    """
+    Adjust the test genotypes the way the v4.1 exome release did.
+
+    Written separately from the pipeline, following
+    ``gnomad_qc/v4/annotations/generate_freq.py``: flag het-non-ref calls, split
+    multiallelics (dropping alts whose locus moves on min-rep), apply sex ploidy,
+    annotate adj (:func:`v4_adj_expr`), then count a het as hom-alt if it passes adj,
+    isn't het-non-ref, its sample wasn't called with the fixed hom-alt model, its
+    alt allele balance (``AD[1] / DP``) is over 0.9 and the alt's adj AF is over 1%
+    (``high_ab_het`` and ``correct_for_high_ab_hets``). v4 tested the AF before
+    adding the hotfixed calls; the release AF is over 1% exactly when that was, since
+    the correction only applied above 1% and only adds alt alleles. Sites whose every
+    alt is AS_lowqual are dropped first, as the pipeline does.
+
+    .. note::
+
+        v4.1 applied sex ploidy before the hotfix, so an XY high-AB het on non-PAR X
+        was set missing rather than made hemizygous, and it hotfixed only adj calls.
+        The correct order is hotfix, sex ploidy, adj (gnomad_production#1243). v4.1
+        is matched here because the MNV counts have to agree with its frequencies
+        (gnomad_production#2300).
+
+    :param test_data: Test dataset fixture.
+    :return: Split variant data with adjusted ``GT``, ``PGT``, ``PID`` and ``adj``.
+    """
+    mt = test_data["vds"].variant_data
+    lowqual = test_data["info"][mt.row_key].AS_lowqual
+    mt = mt.filter_rows(~hl.coalesce(hl.all(lowqual), False))
+    meta = test_data["meta"][mt.col_key]
+    mt = mt.select_cols(
+        sex_karyotype=meta.sex_imputation.sex_karyotype,
+        fixed_homalt_model=meta.project_meta.fixed_homalt_model,
+    )
+    mt = mt.select_entries(
+        "LGT",
+        "LPGT",
+        "PID",
+        "LA",
+        "LAD",
+        "DP",
+        "GQ",
+        _het_non_ref=mt.LGT.is_het_non_ref(),
+    )
+    mt = hl.experimental.sparse_split_multi(mt, filter_changed_loci=True)
+    mt = mt.filter_rows(hl.is_snp(mt.alleles[0], mt.alleles[1]))
+    gt = adjusted_sex_ploidy_expr(mt.locus, mt.GT, mt.sex_karyotype)
+    adj = v4_adj_expr(gt, mt.GQ, mt.DP, mt.AD)
+    af = test_data["release"][mt.row_key].freq[0].AF
+    high_ab_het = (
+        gt.is_het_ref()
+        & adj
+        & ~mt._het_non_ref
+        & ~mt.fixed_homalt_model
+        & (mt.AD[1] / mt.DP > V4_HIGH_AB_HET_AB_CUTOFF)
+        & (af > V4_HIGH_AB_HET_AF_CUTOFF)
+    )
+    return mt.select_entries(
+        "PGT",
+        "PID",
+        GT=hl.if_else(high_ab_het, hl.call(1, 1), gt, missing_false=True),
+        adj=adj,
+    )
+
+
+def count_pairs_directly(mt: hl.MatrixTable, max_distance: int) -> hl.Table:
+    """
+    Count MNV pairs by comparing every two calls in each sample, without the scan.
+
+    Collects each sample's non-ref SNV calls and pairs every two on the same contig 1
+    to ``max_distance`` bp apart. A pair is het-het if both calls are het, phased into
+    the same phase set (``PID``) and carry their alts on the same haplotype; hom-hom
+    if both are hom (hemizygous included); het-hom if exactly one is. Other pairs are
+    dropped. A pair is adj if both calls are.
+
+    :param mt: Output of :func:`v4_release_genotypes`.
+    :param max_distance: Maximum distance in bp between the two SNVs.
+    :return: Table with the key, ``n_*`` counts and ``dist`` of
+        :func:`v4.discover_mnv.discover_mnv`'s output.
+    """
+    mt = mt.filter_entries(hl.is_defined(mt.GT) & mt.GT.is_non_ref())
+    ht = mt.entries()
+    call = hl.struct(
+        locus=ht.locus,
+        alleles=ht.alleles,
+        is_hom=ht.GT.is_hom_var(),
+        hap=hl.or_missing(
+            ht.PGT.phased, hl.range(ht.PGT.ploidy).find(lambda h: ht.PGT[h] == 1)
+        ),
+        PID=ht.PID,
+        adj=ht.adj,
+    )
+    ht = ht.group_by(ht.s).aggregate(
+        calls=hl.sorted(hl.agg.collect(call), key=lambda c: c.locus)
+    )
+    calls = ht.calls
+    pairs = hl.range(hl.len(calls)).flatmap(
+        lambda j: hl.range(j).map(lambda i: hl.struct(prev=calls[i], cur=calls[j]))
+    )
+    pairs = pairs.filter(
+        lambda p: (p.prev.locus.contig == p.cur.locus.contig)
+        & (p.cur.locus.position - p.prev.locus.position >= 1)
+        & (p.cur.locus.position - p.prev.locus.position <= max_distance)
+    )
+    ht = ht.select(pair=pairs).explode("pair")
+    prev, cur = ht.pair.prev, ht.pair.cur
+    ht = ht.select(
+        locus=cur.locus,
+        alleles=cur.alleles,
+        prev_locus=prev.locus,
+        prev_alleles=prev.alleles,
+        is_hethet=hl.coalesce(
+            ~prev.is_hom & ~cur.is_hom & (prev.PID == cur.PID) & (prev.hap == cur.hap),
+            False,
+        ),
+        is_homhom=prev.is_hom & cur.is_hom,
+        is_hethom=prev.is_hom != cur.is_hom,
+        adj=prev.adj & cur.adj,
+    )
+    ht = ht.filter(ht.is_hethet | ht.is_homhom | ht.is_hethom)
+    ht = ht.group_by("locus", "alleles", "prev_locus", "prev_alleles").aggregate(
+        n_hethet=hl.agg.count_where(ht.is_hethet),
+        n_homhom=hl.agg.count_where(ht.is_homhom),
+        n_hethom=hl.agg.count_where(ht.is_hethom),
+        n_total=hl.agg.count(),
+        n_hethet_adj=hl.agg.count_where(ht.is_hethet & ht.adj),
+        n_homhom_adj=hl.agg.count_where(ht.is_homhom & ht.adj),
+        n_hethom_adj=hl.agg.count_where(ht.is_hethom & ht.adj),
+        n_total_adj=hl.agg.count_where(ht.adj),
+    )
+    return ht.annotate(dist=ht.locus.position - ht.prev_locus.position)
+
+
+@pytest.fixture(scope="module")
+def direct_pairs(test_data: dict) -> hl.Table:
+    """
+    MNV pairs counted directly from genotypes adjusted the way v4.1 did.
+
+    :param test_data: Test dataset fixture.
+    :return: Output of :func:`count_pairs_directly`, checkpointed.
+    """
+    ht = count_pairs_directly(v4_release_genotypes(test_data), TEST_MAX_DISTANCE)
+    return ht.checkpoint(hl.utils.new_temp_file("direct_pairs", "ht"))
+
+
+def _pair_differences(
+    mnv_ht: hl.Table, direct_pairs: hl.Table, fields: list, adj_only: bool
+) -> dict:
+    """
+    Collect the pairs whose counts differ between the pipeline and the direct count.
+
+    :param mnv_ht: Pipeline output.
+    :param direct_pairs: Output of the ``direct_pairs`` fixture.
+    :param fields: Fields to compare.
+    :param adj_only: Whether to compare only pairs with an adj carrier in either.
+    :return: Dict from pair to (pipeline, direct) values, for pairs that differ.
+    """
+
+    def _collect(ht: hl.Table) -> dict:
+        if adj_only:
+            ht = ht.filter(ht.n_total_adj > 0)
+        return {
+            (
+                str(r.prev_locus),
+                tuple(r.prev_alleles),
+                str(r.locus),
+                tuple(r.alleles),
+            ): (tuple(r[f] for f in fields))
+            for r in ht.select(*fields).collect()
+        }
+
+    ours, theirs = _collect(mnv_ht), _collect(direct_pairs)
+    return {
+        k: (ours.get(k), theirs.get(k))
+        for k in ours.keys() | theirs.keys()
+        if ours.get(k) != theirs.get(k)
+    }
+
+
+def test_adj_pair_counts_match_direct_count(
+    mnv_ht: hl.Table, direct_pairs: hl.Table
+) -> None:
+    """Every pair's adj counts equal a direct count from v4.1-adjusted genotypes."""
+    diff = _pair_differences(mnv_ht, direct_pairs, ADJ_PAIR_FIELDS, adj_only=True)
+    assert not diff, f"{len(diff)} pairs differ (pipeline, direct): {diff}"
+
+
+def test_raw_pair_counts_match_direct_count(
+    mnv_ht: hl.Table, direct_pairs: hl.Table
+) -> None:
+    """
+    Every pair's raw counts equal a direct count from v4.1-adjusted genotypes.
+
+    Raw counts are where the hotfix order shows, but in the test data none of the
+    calls the two orders treat differently (see
+    :func:`test_raw_alt_counts_match_release`) has another call within 10 bp in the
+    same sample, so this passes before gnomad_production#2300. The pair-level
+    hotfix-order cases are in ``tests/test_genotypes.py``.
+    """
+    diff = _pair_differences(mnv_ht, direct_pairs, RAW_PAIR_FIELDS, adj_only=False)
+    assert not diff, f"{len(diff)} pairs differ (pipeline, direct): {diff}"
+
+
+@pytest.fixture(scope="module")
+def mnv_ht_many_partitions(test_data: dict) -> hl.Table:
+    """
+    Run :func:`discover_mnv` with the variant data split into :data:`N_PARTITIONS`.
+
+    The stored test VDS is one partition, so the other tests never carry the scan's
+    window from one partition into the next.
+
+    :param test_data: Test dataset fixture.
+    :return: MNV pair Table, checkpointed.
+    """
+    vds = test_data["vds"]
+    variant_data = vds.variant_data.repartition(N_PARTITIONS)
+    assert variant_data.n_partitions() == N_PARTITIONS
+    ht = discover_mnv(
+        hl.vds.VariantDataset(vds.reference_data, variant_data),
+        test_data["release"],
+        test_data["info"],
+        test_data["meta"],
+        max_distance=TEST_MAX_DISTANCE,
+    )
+    return ht.checkpoint(hl.utils.new_temp_file("mnv_pairs_partitioned", "ht"))
+
+
+def test_pairs_do_not_depend_on_partitioning(
+    mnv_ht: hl.Table, mnv_ht_many_partitions: hl.Table
+) -> None:
+    """Splitting the variant data into many partitions gives the same pairs."""
+    assert mnv_ht_many_partitions.collect() == mnv_ht.collect()

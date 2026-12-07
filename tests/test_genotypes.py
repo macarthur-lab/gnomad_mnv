@@ -1,10 +1,12 @@
 """Check genotype adjustment and pair classification on hand-built data.
 
 These tests use only tiny synthetic inputs, so they need a local Hail but no GCS
-access. Cases marked ``xfail`` describe the behaviour decided in
-broadinstitute/gnomad_production#2300 (match the v4.1 exome release) that the
-pipeline doesn't implement yet; ``strict=True`` makes them fail loudly once it
-does, so the marker gets removed.
+access. The expected genotypes are what the v4.1 exome release did
+(``gnomad_qc/v4/annotations/generate_freq.py``: split, sex ploidy, adj, then the
+hom-alt hotfix on adj calls), as decided in broadinstitute/gnomad_production#2300,
+including where that differs from the correct answer; comments say where it does.
+Cases marked ``xfail`` are ones the pipeline doesn't match yet; ``strict=True`` makes
+them fail loudly once it does, so the marker gets removed.
 """
 
 import hail as hl
@@ -18,6 +20,14 @@ pytestmark = pytest.mark.usefixtures("hail_session")
 NEEDS_2300 = pytest.mark.xfail(
     strict=True,
     reason="needs the v4.1-matching genotype adjustments (gnomad_production#2300)",
+)
+
+NEEDS_HOTFIX_ALT_INDEX = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "the hotfix takes the call's alt from LGT[1], the ref of a phased alt-first"
+        " call (macarthur-lab/gnomad_mnv#8 review)"
+    ),
 )
 
 SAMPLES = {
@@ -91,6 +101,22 @@ SITES = [
         "af": [0.001],
         "entries": {"xx_fixed": entry([1, 0], [2, 18], phased=True, pid="p")},
     },
+    # Phased alt-first hets at a common site. v4 split the site before adjusting, so
+    # its hotfix read the split call's alt depth (AD[1] / DP), but its adj read
+    # AD[GT[1]], the ref depth of a 1|0 call, and the hotfix only applied to adj
+    # calls. In v4 exomes LGT is only phased for fixed_homalt_model samples, which the
+    # hotfix skips (xx_fixed); the xx and xy calls can't occur there, but they pin
+    # down what v4's code did with one.
+    {
+        "locus": "chr1:6010",
+        "alleles": ["A", "C"],
+        "af": [0.05],
+        "entries": {
+            "xx_fixed": entry([1, 0], [1, 19], phased=True, pid="p"),
+            "xy": entry([1, 0], [1, 19], phased=True, pid="p"),
+            "xx": entry([1, 0], [19, 1], phased=True, pid="p"),
+        },
+    },
     # Unbalanced 1/2: the release splits first, so C (17 / 20) passes adj and
     # G (3 / 20) fails.
     {
@@ -98,6 +124,18 @@ SITES = [
         "alleles": ["A", "C", "G"],
         "af": [0.001, 0.001],
         "entries": {"xx": entry([1, 2], [0, 17, 3])},
+    },
+    # Common alt 2, rare alt 1, each sample carrying one alt in local allele space.
+    # v4 split the site first, so each call was hotfixed on its own alt's AF; the
+    # pipeline has to find that AF through LA.
+    {
+        "locus": "chr1:8000",
+        "alleles": ["A", "C", "G"],
+        "af": [0.001, 0.05],
+        "entries": {
+            "xx": entry([0, 1], [1, 19], la=[0, 2]),
+            "xy": entry([0, 1], [1, 19], la=[0, 1]),
+        },
     },
     # Non-PAR X: an XY het is set missing, an XY hom becomes haploid, XX is
     # unchanged.
@@ -191,6 +229,18 @@ def test_hotfix_skips_rare_sites(genotypes: dict) -> None:
     assert genotypes[("chr1:2000", "xx")].LGT == hl.Call([0, 1])
 
 
+def test_hotfix_uses_the_carried_alts_af(genotypes: dict) -> None:
+    """A high-AB het carrying only a common alt 2 (``LA`` [0, 2]) becomes hom-alt."""
+    e = genotypes[("chr1:8000", "xx")]
+    assert e.LGT == hl.Call([1, 1])
+    assert [r.alleles for r in e._alts] == [["A", "G"]]
+
+
+def test_hotfix_skips_a_rare_alt_next_to_a_common_one(genotypes: dict) -> None:
+    """A high-AB het carrying only the rare alt 1 (``LA`` [0, 1]) stays het."""
+    assert genotypes[("chr1:8000", "xy")].LGT == hl.Call([0, 1])
+
+
 @NEEDS_2300
 def test_hotfix_skips_non_adj_calls(genotypes: dict) -> None:
     """v4 exomes only hotfixed calls that pass adj."""
@@ -217,6 +267,54 @@ def test_alt_first_phased_het_uses_v4_1_allele_balance(genotypes: dict) -> None:
     pass on any version (``legacy_het_ab=True``).
     """
     assert not genotypes[("chr1:6000", "xx_fixed")].adj
+
+
+def test_alt_first_phased_het_in_fixed_model_sample(genotypes: dict) -> None:
+    """
+    A high-AB 1|0 call in a fixed_homalt_model sample stays het and fails adj.
+
+    This is the only kind of phased alt-first het in v4 exomes. The hotfix skips the
+    sample, and v4's adj read the ref depth (1 / 20). Read correctly, the alt depth
+    (19 / 20) passes adj.
+
+    Passes on gnomad_methods < 0.9.1; once gnomad_production#2300 lands it must pass
+    on any version.
+    """
+    e = genotypes[("chr1:6010", "xx_fixed")]
+    assert e.LGT == hl.Call([1, 0], phased=True)
+    assert not e.adj
+
+
+def test_alt_heavy_alt_first_het_is_not_hotfixed(genotypes: dict) -> None:
+    """
+    A high-AB 1|0 call fails v4's adj, so v4's hotfix, which needs adj, skips it.
+
+    Read correctly, the call passes adj (alt depth 19 / 20) and becomes hom-alt.
+
+    Passes on gnomad_methods < 0.9.1; once gnomad_production#2300 lands it must pass
+    on any version.
+    """
+    e = genotypes[("chr1:6010", "xy")]
+    assert e.LGT == hl.Call([1, 0], phased=True)
+    assert not e.adj
+
+
+@NEEDS_HOTFIX_ALT_INDEX
+def test_ref_heavy_alt_first_het_is_not_hotfixed(genotypes: dict) -> None:
+    """
+    A low-AB 1|0 call passes v4's adj and isn't hotfixed.
+
+    v4's hotfix read the split call's alt depth (1 / 20). The pipeline reads
+    ``LAD[LGT[1]]``, the ref depth of a 1|0 call, and the AF of the site's last alt
+    (``_alt_af[LA[0] - 1]``), so it hotfixes the call to ``hl.call(0, 0)``. Read
+    correctly, the call fails adj (alt depth 1 / 20); v4's adj read the ref depth
+    (19 / 20).
+
+    Passes on gnomad_methods < 0.9.1 once the hotfix is fixed.
+    """
+    e = genotypes[("chr1:6010", "xx")]
+    assert e.LGT == hl.Call([1, 0], phased=True)
+    assert e.adj
 
 
 @NEEDS_2300
@@ -260,7 +358,16 @@ def test_chry_calls_follow_sex_karyotype(genotypes: dict) -> None:
 
 PAIR_SAMPLES = {
     s: {"sex_karyotype": "XX", "fixed_homalt_model": False}
-    for s in ["cis", "trans", "unphased", "hom", "het_hom", "far"]
+    for s in [
+        "cis",
+        "cis_low_gq",
+        "diff_pid",
+        "trans",
+        "unphased",
+        "hom",
+        "het_hom",
+        "far",
+    ]
 }
 
 PAIR_SITES = [
@@ -270,6 +377,8 @@ PAIR_SITES = [
         "af": [0.001],
         "entries": {
             "cis": entry([0, 1], [10, 10], phased=True, pid="a"),
+            "cis_low_gq": entry([0, 1], [10, 10], phased=True, pid="e", gq=10),
+            "diff_pid": entry([0, 1], [10, 10], phased=True, pid="c"),
             "trans": entry([0, 1], [10, 10], phased=True, pid="b"),
             "unphased": entry([0, 1], [10, 10]),
             "hom": entry([1, 1], [0, 20]),
@@ -282,6 +391,9 @@ PAIR_SITES = [
         "af": [0.001],
         "entries": {
             "cis": entry([0, 1], [10, 10], phased=True, pid="a"),
+            "cis_low_gq": entry([0, 1], [10, 10], phased=True, pid="e"),
+            # Same haplotype, but a different phase set, so cis isn't confirmed.
+            "diff_pid": entry([0, 1], [10, 10], phased=True, pid="d"),
             "trans": entry([1, 0], [10, 10], phased=True, pid="b"),
             "unphased": entry([0, 1], [10, 10]),
             "hom": entry([1, 1], [0, 20]),
@@ -307,9 +419,10 @@ PAIR_SITES = [
 
 def test_pair_classification() -> None:
     """
-    Count pairs by class, leaving out trans and unphased het pairs.
+    Count pairs by class, leaving out trans, unphased and different-PID het pairs.
 
-    The 10 bp limit is inclusive.
+    A pair counts towards the ``_adj`` counts only if both calls pass adj. The 10 bp
+    limit is inclusive.
     """
     inputs = make_inputs(PAIR_SITES, PAIR_SAMPLES)
     ht = discover_mnv(
@@ -324,16 +437,118 @@ def test_pair_classification() -> None:
             r.n_hethet,
             r.n_homhom,
             r.n_hethom,
+            r.n_total,
+            r.n_hethet_adj,
+            r.n_homhom_adj,
+            r.n_hethom_adj,
             r.n_total_adj,
             r.dist,
         )
         for r in ht.collect()
     }
     assert pairs == {
-        ("chr2:100", "chr2:101"): (1, 1, 1, 3, 1),
-        ("chr2:100", "chr2:110"): (0, 1, 0, 1, 10),
-        ("chr2:101", "chr2:110"): (0, 1, 0, 1, 9),
+        ("chr2:100", "chr2:101"): (2, 1, 1, 4, 1, 1, 1, 3, 1),
+        ("chr2:100", "chr2:110"): (0, 1, 0, 1, 0, 1, 0, 1, 10),
+        ("chr2:101", "chr2:110"): (0, 1, 0, 1, 0, 1, 0, 1, 9),
     }
+
+
+HOTFIX_PAIR_SAMPLES = {
+    "adj": {"sex_karyotype": "XX", "fixed_homalt_model": False},
+    "non_adj": {"sex_karyotype": "XX", "fixed_homalt_model": False},
+    "xy": {"sex_karyotype": "XY", "fixed_homalt_model": False},
+}
+
+HOTFIX_PAIR_SITES = [
+    # High-AB hets at a common site, 5 bp before a rare hom-alt. v4.1 hotfixed only
+    # the adj het (hom-hom pair); the GQ 10 het stayed het (het-hom pair).
+    {
+        "locus": "chr4:100",
+        "alleles": ["A", "C"],
+        "af": [0.05],
+        "entries": {
+            "adj": entry([0, 1], [1, 19]),
+            "non_adj": entry([0, 1], [1, 19], gq=10),
+        },
+    },
+    {
+        "locus": "chr4:105",
+        "alleles": ["A", "G"],
+        "af": [0.001],
+        "entries": {"adj": entry([1, 1], [0, 20]), "non_adj": entry([1, 1], [0, 20])},
+    },
+    # Non-PAR X: an XY high-AB het at a common site, 5 bp before an XY hom-alt. v4.1
+    # applied sex ploidy first, so the het was set missing and there is no pair.
+    {
+        "locus": "chrX:154381000",
+        "alleles": ["T", "C"],
+        "af": [0.05],
+        "entries": {"xy": entry([0, 1], [1, 19])},
+    },
+    {
+        "locus": "chrX:154381005",
+        "alleles": ["T", "G"],
+        "af": [0.001],
+        "entries": {"xy": entry([1, 1], [0, 20])},
+    },
+]
+
+
+@pytest.fixture(scope="module")
+def hotfix_pairs() -> dict:
+    """
+    Run :func:`discover_mnv` on :data:`HOTFIX_PAIR_SITES`.
+
+    The pairs show the hotfix order, which per-alt counts only partly do: the test
+    dataset has calls the two orders treat differently, but none has another call
+    within 10 bp in the same sample.
+
+    :return: Dict keyed by ``(prev locus, locus)`` strings, valued by the raw and adj
+        het-het, hom-hom and het-hom counts.
+    """
+    inputs = make_inputs(HOTFIX_PAIR_SITES, HOTFIX_PAIR_SAMPLES)
+    ht = discover_mnv(
+        inputs.vds,
+        inputs.release_ht,
+        inputs.info_ht,
+        inputs.meta_ht,
+        max_distance=10,
+    )
+    return {
+        (str(r.prev_locus), str(r.locus)): (
+            r.n_hethet,
+            r.n_homhom,
+            r.n_hethom,
+            r.n_hethet_adj,
+            r.n_homhom_adj,
+            r.n_hethom_adj,
+        )
+        for r in ht.collect()
+    }
+
+
+@NEEDS_2300
+def test_non_adj_high_ab_het_pairs_as_het(hotfix_pairs: dict) -> None:
+    """
+    A non-adj high-AB het pairs as a het, an adj one as a hom.
+
+    v4.1 hotfixed only adj calls, so the GQ 10 het gives a raw het-hom pair and the
+    adj het an adj hom-hom pair. The correct order hotfixes both
+    (gnomad_production#1243).
+    """
+    assert hotfix_pairs[("chr4:100", "chr4:105")] == (0, 1, 1, 0, 1, 0)
+
+
+@NEEDS_2300
+def test_xy_non_par_high_ab_het_does_not_pair(hotfix_pairs: dict) -> None:
+    """
+    An XY high-AB het on non-PAR X forms no pair.
+
+    v4.1 set it missing with sex ploidy before the hotfix could make it hemizygous.
+    The correct order makes it hemizygous, giving a hom-hom pair
+    (gnomad_production#1243).
+    """
+    assert ("chrX:154381000", "chrX:154381005") not in hotfix_pairs
 
 
 # KNOWN_ISSUES #1: the scan pairs sites by their site locus, but emits each SNV alt

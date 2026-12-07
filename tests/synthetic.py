@@ -29,17 +29,19 @@ def entry(
     phased: bool = False,
     pid: Optional[str] = None,
     gq: int = 40,
+    la: Optional[List[int]] = None,
 ) -> hl.Struct:
     """
     Build one variant-data entry in local allele space.
 
-    ``LA`` covers every allele at the site, so local and global indices match.
-
-    :param gt: Allele indices of the call, e.g. ``[0, 1]`` or ``[1]``.
-    :param ad: Allele depths, one per allele at the site.
+    :param gt: Local allele indices of the call, e.g. ``[0, 1]`` or ``[1]``.
+    :param ad: Local allele depths, one per entry of ``la``.
     :param phased: Whether the call is phased (``LPGT`` is set to the same call).
     :param pid: Phase set ID. Default is None.
     :param gq: Genotype quality. Default is 40, which passes adj.
+    :param la: Global allele index of each local allele, e.g. ``[0, 2]`` for a
+        sample that only has reads for the site's second alt. Default covers every
+        allele at the site, so local and global indices match.
     :return: Entry struct matching :data:`ENTRY_TYPE`.
     """
     call = hl.Call(gt, phased=phased)
@@ -47,7 +49,7 @@ def entry(
         LGT=call,
         LPGT=call if phased else None,
         PID=pid,
-        LA=list(range(len(ad))),
+        LA=la if la is not None else list(range(len(ad))),
         LAD=ad,
         DP=sum(ad),
         GQ=gq,

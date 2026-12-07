@@ -325,9 +325,13 @@ is also a Call type. Use `.phased`, `[0]`, `[1]` — not string methods.
 runs two kinds of test:
 
 - `tests/test_genotypes.py` — hand-built inputs for each genotype edge case
-  (hotfix, `1/2`, alt-first phased hets, AS_lowqual, sex ploidy, PAR/non-PAR, chrY)
-  and for pair classification (cis, trans, unphased, hom-hom, het-hom, the 10 bp
-  limit). No GCS access needed.
+  (hotfix, including a sample carrying one alt of a multiallelic site in local allele
+  space, `1/2`, alt-first phased hets, AS_lowqual, sex ploidy, PAR/non-PAR, chrY) and
+  for pair classification (cis, trans, unphased, different phase sets, a call failing
+  adj, hom-hom, het-hom, the 10 bp limit, and pairs that show the hotfix order, which
+  the test dataset has none of). The expected genotypes are what the v4.1
+  exome release did, and the comments say where that differs from the correct
+  answer. No GCS access needed.
 - `tests/test_test_data.py` (marker `gcs`) — runs the pipeline on the small test
   dataset and checks that:
   - every release SNV is counted, and any extra alt sits at an AS_lowqual site;
@@ -336,16 +340,25 @@ runs two kinds of test:
     counts are where the hotfix order shows);
   - pairs are within 10 bp, every pair class is present, and pair counts fit the alt
     counts;
+  - each pair's adj and raw counts equal a direct count, without the scan, from
+    genotypes adjusted the way the v4.1 release did (`gnomad_qc` v4
+    `generate_freq.py`);
+  - the pairs are the same with the variant data split into 16 partitions, since the
+    stored dataset is one partition;
   - the pairs match `tests/data/expected_mnv_pairs.tsv` (rewrite with
     `--update-expected`).
 
-  These take about 3 minutes locally and need an 8 GB Spark driver heap (set
+  These take about 10 minutes locally and need an 8 GB Spark driver heap (set
   `MNV_TEST_DRIVER_MEMORY` to change it).
 
 Tests marked `gcs` are skipped when `CI` is set; `pytest -m "not gcs"` runs only the
 fast ones. Tests marked `xfail(strict=True)` describe the v4.1-matching behaviour
-decided in gnomad_production#2300 and start failing once it is implemented, so the
-marker gets removed.
+decided in gnomad_production#2300 (and, for a phased alt-first het, the hotfix's
+alt-allele lookup) and start failing once it is implemented, so the marker gets
+removed. They expect gnomad_methods' pre-0.9.1 adj reading for alt-first hets: until
+gnomad_production#2300 pins that reading in the pipeline, the alt-first tests fail on
+gnomad_methods 0.9.1 or later, which is correct, since the pipeline would then not
+match v4.1.
 
 The test dataset is a release-only VDS cut down to `TEST_DATA_WINDOWS` (one partition,
 reference blocks split at the window edges), plus slices of the release, info, VEP and
